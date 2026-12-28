@@ -454,6 +454,22 @@ class QueueAdmin(app_commands.Group):
         if not q: return
         if not any(a['user_id']==member.id for a in get_active(q['id'])): return await interaction.response.send_message(f'{member.mention} is not farming {q["name"]}.',ephemeral=True)
         await interaction.response.defer(ephemeral=True); await finish_player(q['id'],member.id); await notify(q['id'],f'⛔ {member.mention} was removed from {q["name"]} by {interaction.user.mention}.'); await interaction.followup.send(f'Ended {member.mention}’s {q["name"]} session.',ephemeral=True)
+    @app_commands.command(name='edit-timer',description='Manually change the remaining time for an active player')
+    @app_commands.describe(name='Map queue name',member='Active player whose timer to change',minutes='New remaining time in minutes (1–1440)')
+    @manager_check()
+    async def edit_timer(self,interaction:discord.Interaction,name:str,member:discord.Member,minutes:app_commands.Range[int,1,1440]):
+        q=await self.find_queue(interaction,name)
+        if not q: return
+        active=db.execute('SELECT started_at,active_until FROM active_sessions WHERE queue_id=? AND user_id=?',(q['id'],member.id)).fetchone()
+        if not active:
+            return await interaction.response.send_message(f'{member.mention} does not have an active slot in {q["name"]}.',ephemeral=True)
+        new_end=(datetime.now(timezone.utc)+timedelta(minutes=minutes)).isoformat()
+        db.execute('UPDATE active_sessions SET active_until=? WHERE queue_id=? AND user_id=?',(new_end,q['id'],member.id))
+        db.commit()
+        await refresh_panel(q['id'])
+        await notify(q['id'],f'⏱️ {member.mention}’s remaining session time was changed to **{fmt_duration(minutes)}** by {interaction.user.mention}.')
+        await interaction.response.send_message(f"Updated {member.mention}’s remaining time in **{q['name']}** to **{fmt_duration(minutes)}**.",ephemeral=True)
+
     @app_commands.command(name='remove',description='Remove someone from a map waiting list')
     @app_commands.describe(name='Map queue name',member='Waiting player to remove')
     @manager_check()
