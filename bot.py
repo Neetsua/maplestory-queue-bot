@@ -9,6 +9,7 @@ DB_PATH = os.getenv('QUEUE_DB_PATH', 'queue.sqlite3')
 DEFAULT_MINUTES = 240
 LEGACY_GUILD_ID = 1577940480736501830
 intents = discord.Intents.default()
+intents.members = True
 bot = commands.Bot(command_prefix='!', intents=intents)
 db = sqlite3.connect(DB_PATH)
 db.row_factory = sqlite3.Row
@@ -90,7 +91,36 @@ def is_manager_member(gid, member):
     if getattr(member, 'guild_permissions', None) and member.guild_permissions.manage_guild:
         return True
     rid = manager_role_id(gid)
-    return bool(rid and isinstance(member, discord.Member) and any(r.id == rid for r in member.roles))
+    if isinstance(member, discord.Member):
+        if any(r.name == 'Queue Manager' for r in member.roles):
+            return True
+        return bool(rid and any(r.id == rid for r in member.roles))
+    return False
+
+def queue_tier(gid, uid, guild=None):
+    # Lower numbers are higher priority. Guests entered by name are always last.
+    if uid < 0:
+        return 5
+    if guild is None:
+        guild = bot.get_guild(gid)
+    member = guild.get_member(uid) if guild else None
+    if member and is_manager_member(gid, member):
+        return 1
+    role_names = {r.name for r in member.roles} if member else set()
+    if 'Strike' in role_names:
+        return 2
+    if 'Tired' in role_names:
+        return 3
+    # Guest Queuers and other server members share the fourth tier.
+    return 4
+
+def sort_waiting_ids(qid, ids):
+    q = db.execute('SELECT guild_id FROM queues WHERE id=?', (qid,)).fetchone()
+    if not q:
+        return ids
+    guild = bot.get_guild(q['guild_id'])
+    # Python's sort is stable, so members within a tier retain their arrival order.
+    return sorted(ids, key=lambda uid: queue_tier(q['guild_id'], uid, guild))
 
 def manager_check():
     async def predicate(interaction):
@@ -106,6 +136,7 @@ def get_active(qid):
 def get_waiting(qid):
     return db.execute('SELECT user_id FROM queue_members WHERE queue_id=? ORDER BY position', (qid,)).fetchall()
 def set_waiting(qid, ids):
+    ids = sort_waiting_ids(qid, ids)
     db.execute('DELETE FROM queue_members WHERE queue_id=?', (qid,))
     for i, uid in enumerate(ids,1): db.execute('INSERT INTO queue_members(queue_id,user_id,position) VALUES(?,?,?)',(qid,uid,i))
     db.commit()
@@ -139,7 +170,7 @@ def build_embed(q):
     embed.add_field(name='Currently farming',value='\n'.join(lines),inline=False)
     if waiting: embed.add_field(name=f'Waiting list ({len(waiting)})',value='\n'.join(f'**{i}.** {display_identity(r["user_id"])}' for i,r in enumerate(waiting,1)),inline=False)
     else: embed.add_field(name='Waiting list',value='Nobody is waiting.',inline=False)
-    embed.set_footer(text='First come, first served • Finish early to free a slot')
+    embed.set_footer(text='Priority: Queue Manager → Strike → Tired → Guest Queuers / Members → Guests')
     return embed
 
 async def get_channel(cid):
@@ -168,7 +199,7 @@ async def fill_slots(qid):
     q=db.execute('SELECT * FROM queues WHERE id=?',(qid,)).fetchone()
     if not q: return
     if q['paused']: await refresh_panel(qid); return
-    active=get_active(qid); waiting=[r['user_id'] for r in get_waiting(qid)]
+    active=get_active(qid); waiting=sort_waiting_ids(qid, [r['user_id'] for r in get_waiting(qid)])
     guild=bot.get_guild(q['guild_id'])
     while len(active)<q['capacity'] and waiting:
         uid=waiting.pop(0); member=(guild.get_member(uid) if guild and uid > 0 else None)
@@ -204,14 +235,16 @@ class QueuePanel(discord.ui.View):
                 if q['paused']: return await interaction.response.send_message('This queue is paused.',ephemeral=True)
                 if any(r['user_id']==uid for r in active): return await interaction.response.send_message(f"You're already farming {q['name']}.",ephemeral=True)
                 if uid in ids: return await interaction.response.send_message(f'You are already waiting at position **{ids.index(uid)+1}**.',ephemeral=True)
-                if len(active)<q['capacity']:
+                if len(active)<q['capacity'] and not ids:
                     now=datetime.now(timezone.utc); unlimited=is_manager_member(q['guild_id'],interaction.user); end=None if unlimited else (now+timedelta(minutes=q['duration_minutes'])).isoformat()
                     db.execute('INSERT INTO active_sessions VALUES(?,?,?,?)',(self.qid,uid,now.isoformat(),end)); db.commit()
                     await interaction.response.send_message(f'You are now farming {q["name"]}! Session: **{"Unlimited (Queue Manager)" if unlimited else fmt_duration(q["duration_minutes"])}**.',ephemeral=True)
                     await notify(self.qid,f'🍁 <@{uid}> has started farming {q["name"]}.')
                 else:
                     ids.append(uid); set_waiting(self.qid,ids)
-                    await interaction.response.send_message(f'All {q["capacity"]} slots are occupied. You are waiting at position **{len(ids)}**.',ephemeral=True)
+                    ids=[r['user_id'] for r in get_waiting(self.qid)]
+                    await interaction.response.send_message(f'You joined the priority waiting list at position **{ids.index(uid)+1}**.',ephemeral=True)
+                    await fill_slots(self.qid)
             elif action=='leave':
                 if uid in ids:
                     ids.remove(uid); set_waiting(self.qid,ids); await interaction.response.send_message(f"You've left the {q['name']} waiting list.",ephemeral=True)
@@ -259,14 +292,16 @@ class QueueAdmin(app_commands.Group):
         cur=db.execute('INSERT INTO guests(guild_id,queue_id,guest_name) VALUES(?,?,?)',(interaction.guild.id,q['id'],guest_name))
         uid=-cur.lastrowid
         active=get_active(q['id']); waiting=[r['user_id'] for r in get_waiting(q['id'])]
-        if len(active)<q['capacity'] and not q['paused']:
+        if len(active)<q['capacity'] and not q['paused'] and not waiting:
             now=datetime.now(timezone.utc); end=(now+timedelta(minutes=q['duration_minutes'])).isoformat()
             db.execute('INSERT INTO active_sessions(queue_id,user_id,started_at,active_until) VALUES(?,?,?,?)',(q['id'],uid,now.isoformat(),end)); db.commit()
             status=f'added to an active slot for **{fmt_duration(q["duration_minutes"])}**'
             await notify(q['id'],f'🍁 Guest **{discord.utils.escape_markdown(guest_name)}** has started farming {q["name"]}.')
         else:
             waiting.append(uid); set_waiting(q['id'],waiting); db.commit()
-            status=f'added to the waiting list at position **{len(waiting)}**'
+            waiting=[r['user_id'] for r in get_waiting(q['id'])]
+            status=f'added to the priority waiting list at position **{waiting.index(uid)+1}**'
+            await fill_slots(q['id'])
         await refresh_panel(q['id'])
         await interaction.response.send_message(f'Added guest **{discord.utils.escape_markdown(guest_name)}** to {q["name"]}: {status}. Guests count toward the map capacity.',ephemeral=True)
     @app_commands.command(name='guest-remove',description='Remove a guest from a map queue')
@@ -447,6 +482,16 @@ async def timer_check():
     for r in expired:
         q=db.execute('SELECT name FROM queues WHERE id=?',(r['queue_id'],)).fetchone()
         if await finish_player(r['queue_id'],r['user_id']): await notify(r['queue_id'],f'⏰ {display_identity(r["user_id"])}’s {q["name"]} farming session has ended.')
+
+@bot.event
+async def on_member_update(before, after):
+    # Reorder any waiting lists immediately when a member's tier roles change.
+    if before.roles != after.roles:
+        for q in queues_for(after.guild.id):
+            ids = [r['user_id'] for r in get_waiting(q['id'])]
+            if after.id in ids:
+                set_waiting(q['id'], ids)
+                await refresh_panel(q['id'])
 
 @bot.event
 async def on_ready():
