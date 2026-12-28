@@ -98,7 +98,7 @@ def is_manager_member(gid, member):
     return False
 
 def queue_tier(gid, uid, guild=None):
-    # Lower numbers are higher priority. Guests entered by name are always last.
+    # Lower numbers are higher priority. Name-only guests are always last.
     if uid < 0:
         return 5
     if guild is None:
@@ -111,8 +111,17 @@ def queue_tier(gid, uid, guild=None):
         return 2
     if 'Tired' in role_names:
         return 3
-    # Guest Queuers and other server members share the fourth tier.
-    return 4
+    return 4  # Guest Queuers (and any legacy entries awaiting role assignment)
+
+def can_join_queue(gid, member):
+    role_names = {r.name for r in getattr(member, 'roles', [])}
+    return (is_manager_member(gid, member) or
+            'Strike' in role_names or 'Tired' in role_names or
+            'Guest Queuers' in role_names)
+
+def queue_tier_title(tier):
+    return {1: '👑 Queue Manager', 2: '⚔️ Strike', 3: '🔥 Tired',
+            4: '🎟️ Guest Queuers', 5: '👤 Guests'}[tier]
 
 def sort_waiting_ids(qid, ids):
     q = db.execute('SELECT guild_id FROM queues WHERE id=?', (qid,)).fetchone()
@@ -168,9 +177,25 @@ def build_embed(q):
             lines.append(f'**Slot {i+1}:** {display_identity(a["user_id"])} — {rem}')
         else: lines.append(f'**Slot {i+1}:** Available')
     embed.add_field(name='Currently farming',value='\n'.join(lines),inline=False)
-    if waiting: embed.add_field(name=f'Waiting list ({len(waiting)})',value='\n'.join(f'**{i}.** {display_identity(r["user_id"])}' for i,r in enumerate(waiting,1)),inline=False)
-    else: embed.add_field(name='Waiting list',value='Nobody is waiting.',inline=False)
-    embed.set_footer(text='Priority: Queue Manager → Strike → Tired → Guest Queuers / Members → Guests')
+    if waiting:
+        guild = bot.get_guild(q['guild_id'])
+        grouped = {tier: [] for tier in range(1, 6)}
+        for row in waiting:
+            uid = row['user_id']
+            grouped[queue_tier(q['guild_id'], uid, guild)].append(uid)
+        sections = []
+        for tier in range(1, 6):
+            if grouped[tier]:
+                entries = '\n'.join(f'**{i}.** {display_identity(uid)}' for i, uid in enumerate(grouped[tier], 1))
+                sections.append(f'**{queue_tier_title(tier)}**\n{entries}')
+        waiting_text = '\n\n'.join(sections)
+        # Discord embed fields are limited to 1024 characters.
+        if len(waiting_text) > 1024:
+            waiting_text = waiting_text[:1000].rsplit('\n', 1)[0] + '\n…'
+        embed.add_field(name=f'Waiting list ({len(waiting)})', value=waiting_text, inline=False)
+    else:
+        embed.add_field(name='Waiting list', value='Nobody is waiting.', inline=False)
+    embed.set_footer(text='Priority: Queue Manager → Strike → Tired → Guest Queuers → Guests')
     return embed
 
 async def get_channel(cid):
@@ -232,6 +257,8 @@ class QueuePanel(discord.ui.View):
             if not q: return await interaction.response.send_message('This queue no longer exists.',ephemeral=True)
             uid=interaction.user.id; active=get_active(self.qid); ids=[r['user_id'] for r in get_waiting(self.qid)]
             if action=='join':
+                if not can_join_queue(q['guild_id'], interaction.user):
+                    return await interaction.response.send_message('You need one of these server roles to join: **Queue Manager**, **Strike**, **Tired**, or **Guest Queuers**.', ephemeral=True)
                 if q['paused']: return await interaction.response.send_message('This queue is paused.',ephemeral=True)
                 if any(r['user_id']==uid for r in active): return await interaction.response.send_message(f"You're already farming {q['name']}.",ephemeral=True)
                 if uid in ids: return await interaction.response.send_message(f'You are already waiting at position **{ids.index(uid)+1}**.',ephemeral=True)
@@ -432,6 +459,8 @@ class QueueAdmin(app_commands.Group):
         wids=[r['user_id'] for r in get_waiting(q['id'])]
         if waiting_member.id not in wids:
             return await interaction.response.send_message(f'{waiting_member.mention} is not on the {q["name"]} waiting list.',ephemeral=True)
+        if not can_join_queue(q['guild_id'], waiting_member):
+            return await interaction.response.send_message(f'{waiting_member.mention} needs a Queue Manager, Strike, Tired, or Guest Queuers role.', ephemeral=True)
         old_label=(f'Guest **{discord.utils.escape_markdown(guest_row["guest_name"])}**' if active_uid < 0 and guest_row else f'<@{active_uid}>')
         await interaction.response.defer(ephemeral=True)
         db.execute('DELETE FROM active_sessions WHERE queue_id=? AND user_id=?',(q['id'],active_uid))
@@ -449,6 +478,7 @@ class QueueAdmin(app_commands.Group):
         q=await self.find_queue(interaction,name)
         if not q: return
         if q['paused']: return await interaction.response.send_message('Queue is paused.',ephemeral=True)
+        if not can_join_queue(q['guild_id'], member): return await interaction.response.send_message(f'{member.mention} needs a Queue Manager, Strike, Tired, or Guest Queuers role.', ephemeral=True)
         if len(get_active(q['id']))>=q['capacity']: return await interaction.response.send_message('All slots are occupied.',ephemeral=True)
         if any(a['user_id']==member.id for a in get_active(q['id'])): return await interaction.response.send_message('That player is already active.',ephemeral=True)
         ids=[r['user_id'] for r in get_waiting(q['id'])]
