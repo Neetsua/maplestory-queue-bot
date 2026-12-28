@@ -113,6 +113,18 @@ def queue_tier(gid, uid, guild=None):
         return 3
     return 4  # Guest Queuers (and any legacy entries awaiting role assignment)
 
+def session_minutes(gid, member, default_minutes):
+    # Guest Queuers receive a 3-hour session. Higher tiers keep the queue's
+    # configured duration if a member happens to hold multiple queue roles.
+    if isinstance(member, discord.Member):
+        role_names = {r.name for r in member.roles}
+        higher_tier = (is_manager_member(gid, member) or
+                       'Strike' in role_names or 'Tired' in role_names)
+        if 'Guest Queuers' in role_names and not higher_tier:
+            return 180
+    return default_minutes
+
+
 def can_join_queue(gid, member):
     role_names = {r.name for r in getattr(member, 'roles', [])}
     return (is_manager_member(gid, member) or
@@ -149,6 +161,19 @@ def set_waiting(qid, ids):
     db.execute('DELETE FROM queue_members WHERE queue_id=?', (qid,))
     for i, uid in enumerate(ids,1): db.execute('INSERT INTO queue_members(queue_id,user_id,position) VALUES(?,?,?)',(qid,uid,i))
     db.commit()
+def is_active_anywhere(gid, uid):
+    return db.execute('SELECT 1 FROM active_sessions a JOIN queues q ON q.id=a.queue_id WHERE q.guild_id=? AND a.user_id=? LIMIT 1', (gid, uid)).fetchone() is not None
+
+async def remove_from_other_waitlists(gid, uid, keep_qid):
+    rows = db.execute('SELECT id FROM queues WHERE guild_id=? AND id<>?', (gid, keep_qid)).fetchall()
+    for row in rows:
+        qid = row['id']
+        ids = [r['user_id'] for r in get_waiting(qid)]
+        if uid in ids:
+            ids.remove(uid)
+            set_waiting(qid, ids)
+            await refresh_panel(qid)
+
 def fmt_duration(minutes):
     h,m=divmod(minutes,60); return f'{h}h {m}m' if m else f'{h}h'
 def display_identity(uid):
@@ -232,11 +257,13 @@ async def fill_slots(qid):
             try: member=await guild.fetch_member(uid)
             except (discord.NotFound,discord.Forbidden,discord.HTTPException): member=None
         unlimited=bool(member and is_manager_member(q['guild_id'],member))
-        now=datetime.now(timezone.utc); end=None if unlimited else (now+timedelta(minutes=q['duration_minutes'])).isoformat()
+        minutes=session_minutes(q['guild_id'], member, q['duration_minutes'])
+        now=datetime.now(timezone.utc); end=None if unlimited else (now+timedelta(minutes=minutes)).isoformat()
         db.execute('INSERT OR REPLACE INTO active_sessions(queue_id,user_id,started_at,active_until) VALUES(?,?,?,?)',(qid,uid,now.isoformat(),end)); db.commit()
+        if uid > 0: await remove_from_other_waitlists(q['guild_id'], uid, qid)
         active=get_active(qid)
         identity=display_identity(uid)
-        await notify(qid,f'🍁 {identity} your {q["name"]} farming slot is ready! Session: **{"Unlimited (Queue Manager)" if unlimited else fmt_duration(q["duration_minutes"])}**.')
+        await notify(qid,f'🍁 {identity} your {q["name"]} farming slot is ready! Session: **{"Unlimited (Queue Manager)" if unlimited else fmt_duration(minutes)}**.')
     set_waiting(qid,waiting); await refresh_panel(qid)
 async def finish_player(qid,uid):
     cur=db.execute('DELETE FROM active_sessions WHERE queue_id=? AND user_id=?',(qid,uid)); db.commit()
@@ -260,12 +287,16 @@ class QueuePanel(discord.ui.View):
                 if not can_join_queue(q['guild_id'], interaction.user):
                     return await interaction.response.send_message('You need one of these server roles to join: **Queue Manager**, **Strike**, **Tired**, or **Guest Queuers**.', ephemeral=True)
                 if q['paused']: return await interaction.response.send_message('This queue is paused.',ephemeral=True)
+                if is_active_anywhere(q['guild_id'], uid): return await interaction.response.send_message('You already have an active slot in another queue. Finish that session before joining another queue.', ephemeral=True)
                 if any(r['user_id']==uid for r in active): return await interaction.response.send_message(f"You're already farming {q['name']}.",ephemeral=True)
                 if uid in ids: return await interaction.response.send_message(f'You are already waiting at position **{ids.index(uid)+1}**.',ephemeral=True)
                 if len(active)<q['capacity'] and not ids:
-                    now=datetime.now(timezone.utc); unlimited=is_manager_member(q['guild_id'],interaction.user); end=None if unlimited else (now+timedelta(minutes=q['duration_minutes'])).isoformat()
+                    unlimited=is_manager_member(q['guild_id'],interaction.user)
+                    minutes=session_minutes(q['guild_id'], interaction.user, q['duration_minutes'])
+                    now=datetime.now(timezone.utc); end=None if unlimited else (now+timedelta(minutes=minutes)).isoformat()
                     db.execute('INSERT INTO active_sessions VALUES(?,?,?,?)',(self.qid,uid,now.isoformat(),end)); db.commit()
-                    await interaction.response.send_message(f'You are now farming {q["name"]}! Session: **{"Unlimited (Queue Manager)" if unlimited else fmt_duration(q["duration_minutes"])}**.',ephemeral=True)
+                    await remove_from_other_waitlists(q['guild_id'], uid, self.qid)
+                    await interaction.response.send_message(f'You are now farming {q["name"]}! Session: **{"Unlimited (Queue Manager)" if unlimited else fmt_duration(minutes)}**.',ephemeral=True)
                     await notify(self.qid,f'🍁 <@{uid}> has started farming {q["name"]}.')
                 else:
                     ids.append(uid); set_waiting(self.qid,ids)
@@ -459,6 +490,8 @@ class QueueAdmin(app_commands.Group):
         wids=[r['user_id'] for r in get_waiting(q['id'])]
         if waiting_member.id not in wids:
             return await interaction.response.send_message(f'{waiting_member.mention} is not on the {q["name"]} waiting list.',ephemeral=True)
+        if is_active_anywhere(q['guild_id'], waiting_member.id):
+            return await interaction.response.send_message(f'{waiting_member.mention} already has an active slot in another queue.', ephemeral=True)
         if not can_join_queue(q['guild_id'], waiting_member):
             return await interaction.response.send_message(f'{waiting_member.mention} needs a Queue Manager, Strike, Tired, or Guest Queuers role.', ephemeral=True)
         old_label=(f'Guest **{discord.utils.escape_markdown(guest_row["guest_name"])}**' if active_uid < 0 and guest_row else f'<@{active_uid}>')
@@ -468,7 +501,7 @@ class QueueAdmin(app_commands.Group):
             db.execute('DELETE FROM guests WHERE id=?',(abs(active_uid),))
         wids.remove(waiting_member.id); set_waiting(q['id'],wids)
         unlimited=is_manager_member(q['guild_id'],waiting_member); now=datetime.now(timezone.utc); end=None if unlimited else (now+timedelta(minutes=q['duration_minutes'])).isoformat()
-        db.execute('INSERT INTO active_sessions VALUES(?,?,?,?)',(q['id'],waiting_member.id,now.isoformat(),end)); db.commit(); await refresh_panel(q['id'])
+        db.execute('INSERT INTO active_sessions VALUES(?,?,?,?)',(q['id'],waiting_member.id,now.isoformat(),end)); db.commit(); await remove_from_other_waitlists(q['guild_id'], waiting_member.id, q['id']); await refresh_panel(q['id'])
         await notify(q['id'],f'🔄 {old_label} was replaced by {waiting_member.mention} in {q["name"]} by {interaction.user.mention}.')
         await interaction.followup.send(f'Replaced {old_label} with {waiting_member.mention} in {q["name"]}. The replacement received a fresh session.',ephemeral=True)
     @app_commands.command(name='transfer',description='Assign an open slot to a player in a map queue')
@@ -480,11 +513,11 @@ class QueueAdmin(app_commands.Group):
         if q['paused']: return await interaction.response.send_message('Queue is paused.',ephemeral=True)
         if not can_join_queue(q['guild_id'], member): return await interaction.response.send_message(f'{member.mention} needs a Queue Manager, Strike, Tired, or Guest Queuers role.', ephemeral=True)
         if len(get_active(q['id']))>=q['capacity']: return await interaction.response.send_message('All slots are occupied.',ephemeral=True)
-        if any(a['user_id']==member.id for a in get_active(q['id'])): return await interaction.response.send_message('That player is already active.',ephemeral=True)
+        if is_active_anywhere(q['guild_id'], member.id): return await interaction.response.send_message('That player already has an active slot in another queue.',ephemeral=True)
         ids=[r['user_id'] for r in get_waiting(q['id'])]
         if member.id in ids: ids.remove(member.id); set_waiting(q['id'],ids)
         unlimited=is_manager_member(q['guild_id'],member); now=datetime.now(timezone.utc); end=None if unlimited else (now+timedelta(minutes=q['duration_minutes'])).isoformat()
-        db.execute('INSERT INTO active_sessions VALUES(?,?,?,?)',(q['id'],member.id,now.isoformat(),end)); db.commit(); await refresh_panel(q['id']); await notify(q['id'],f'🍁 {member.mention} was assigned a {q["name"]} slot by {interaction.user.mention}.')
+        db.execute('INSERT INTO active_sessions VALUES(?,?,?,?)',(q['id'],member.id,now.isoformat(),end)); db.commit(); await remove_from_other_waitlists(q['guild_id'], member.id, q['id']); await refresh_panel(q['id']); await notify(q['id'],f'🍁 {member.mention} was assigned a {q["name"]} slot by {interaction.user.mention}.')
         await interaction.response.send_message(f'Assigned {member.mention} to {q["name"]}.',ephemeral=True)
     @app_commands.command(name='next',description='End the earliest-ending active session in a map queue')
     @app_commands.describe(name='Map queue name')
