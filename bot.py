@@ -135,7 +135,7 @@ def can_join_queue(gid, member):
             'Guest Queuers' in role_names)
 
 def queue_tier_title(tier):
-    return {1: '👑 Queue Manager', 2: '⚔️ Strike', 3: '🔥 Tired',
+    return {1: '👑 Queue Manager', 2: '⚡ Strike', 3: '🔥 Tired',
             4: '🎟️ Guest Queuers', 5: '👤 Guests'}[tier]
 
 def sort_waiting_ids(qid, ids):
@@ -192,7 +192,7 @@ def build_embed(q):
     pending=db.execute('SELECT user_id,expires_at FROM pending_offers WHERE queue_id=?',(q['id'],)).fetchone()
     embed=discord.Embed(title=f'🍁 {q["name"]} Farming Queue',
         description=f'Up to {q["capacity"]} players can farm {q["name"]} at the same time.', color=discord.Color.gold())
-    embed.add_field(name='Map status', value='⏸️ Paused' if q['paused'] else ('🟢 Available' if len(active)<q['capacity'] else '🟠 All slots full'), inline=True)
+    embed.add_field(name='Map status', value='⏸️ Paused' if q['paused'] else ('🟢 Available' if len(active) + (1 if pending else 0) < q['capacity'] else '🟠 All slots full'), inline=True)
     embed.add_field(name='Occupied slots',value=f'**{len(active) + (1 if pending else 0)}/{q["capacity"]}**',inline=True)
     embed.add_field(name='Session length',value=fmt_duration(q['duration_minutes']),inline=True)
     lines=[]
@@ -353,7 +353,7 @@ class QueuePanel(discord.ui.View):
                 if is_active_anywhere(q['guild_id'], uid): return await interaction.response.send_message('You already have an active slot in another queue. Finish that session before joining another queue.', ephemeral=True)
                 if any(r['user_id']==uid for r in active): return await interaction.response.send_message(f"You're already farming {q['name']}.",ephemeral=True)
                 if uid in ids: return await interaction.response.send_message(f'You are already waiting at position **{ids.index(uid)+1}**.',ephemeral=True)
-                if len(active)<q['capacity'] and not ids:
+                if len(active)<q['capacity'] and not ids and not db.execute('SELECT 1 FROM pending_offers WHERE queue_id=?',(self.qid,)).fetchone():
                     unlimited=is_manager_member(q['guild_id'],interaction.user)
                     minutes=session_minutes(q['guild_id'], interaction.user, q['duration_minutes'])
                     now=datetime.now(timezone.utc); end=None if unlimited else (now+timedelta(minutes=minutes)).isoformat()
@@ -407,7 +407,7 @@ class QueueAdmin(app_commands.Group):
         cur=db.execute('INSERT INTO guests(guild_id,queue_id,guest_name) VALUES(?,?,?)',(interaction.guild.id,q['id'],guest_name))
         uid=-cur.lastrowid
         active=get_active(q['id']); waiting=[r['user_id'] for r in get_waiting(q['id'])]
-        if len(active)<q['capacity'] and not q['paused'] and not waiting:
+        if len(active)<q['capacity'] and not q['paused'] and not waiting and not db.execute('SELECT 1 FROM pending_offers WHERE queue_id=?',(q['id'],)).fetchone():
             now=datetime.now(timezone.utc); end=(now+timedelta(minutes=q['duration_minutes'])).isoformat()
             db.execute('INSERT INTO active_sessions(queue_id,user_id,started_at,active_until) VALUES(?,?,?,?)',(q['id'],uid,now.isoformat(),end)); db.commit()
             status=f'added to an active slot for **{fmt_duration(q["duration_minutes"])}**'
@@ -585,7 +585,7 @@ class QueueAdmin(app_commands.Group):
         if not q: return
         if q['paused']: return await interaction.response.send_message('Queue is paused.',ephemeral=True)
         if not can_join_queue(q['guild_id'], member): return await interaction.response.send_message(f'{member.mention} needs a Queue Manager, Strike, Tired, or Guest Queuers role.', ephemeral=True)
-        if len(get_active(q['id']))>=q['capacity']: return await interaction.response.send_message('All slots are occupied.',ephemeral=True)
+        if len(get_active(q['id']))>=q['capacity'] or db.execute('SELECT 1 FROM pending_offers WHERE queue_id=?',(q['id'],)).fetchone(): return await interaction.response.send_message('That slot is reserved while someone has 2 minutes to accept their position. Please wait until the offer is accepted or expires.',ephemeral=True)
         if is_active_anywhere(q['guild_id'], member.id): return await interaction.response.send_message('That player already has an active slot in another queue.',ephemeral=True)
         ids=[r['user_id'] for r in get_waiting(q['id'])]
         if member.id in ids: ids.remove(member.id); set_waiting(q['id'],ids)
