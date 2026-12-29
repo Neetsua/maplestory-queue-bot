@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS guests (
 CREATE TABLE IF NOT EXISTS pending_offers (
  queue_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS queue_tier_priorities (
+ queue_id INTEGER NOT NULL, tier INTEGER NOT NULL, priority INTEGER,
+ PRIMARY KEY(queue_id,tier)
+);
 ''')
 
 # Migrate the prior single-queue database without discarding queue data.
@@ -138,13 +142,22 @@ def queue_tier_title(tier):
     return {1: '👑 Queue Manager', 2: '⚡ Strike', 3: '🔥 Tired',
             4: '🎟️ Guest Queuers', 5: '👤 Guests'}[tier]
 
+def tier_priority(qid, tier):
+    row = db.execute('SELECT priority FROM queue_tier_priorities WHERE queue_id=? AND tier=?', (qid, tier)).fetchone()
+    # No saved override means the original default order. NULL means disabled.
+    return tier if row is None else row['priority']
+
+def tier_enabled(qid, tier):
+    return tier_priority(qid, tier) is not None
+
 def sort_waiting_ids(qid, ids):
     q = db.execute('SELECT guild_id FROM queues WHERE id=?', (qid,)).fetchone()
     if not q:
         return ids
     guild = bot.get_guild(q['guild_id'])
-    # Python's sort is stable, so members within a tier retain their arrival order.
-    return sorted(ids, key=lambda uid: queue_tier(q['guild_id'], uid, guild))
+    # Stable sorting preserves FIFO order among all tiers sharing a priority.
+    return sorted(ids, key=lambda uid: (tier_priority(qid, queue_tier(q['guild_id'], uid, guild)) is None,
+                                        tier_priority(qid, queue_tier(q['guild_id'], uid, guild)) or 999))
 
 def manager_check():
     async def predicate(interaction):
@@ -211,15 +224,21 @@ def build_embed(q):
         embed.add_field(name='Position offered',value=f'{display_identity(pending["user_id"])} has **{secs//60}:{secs%60:02d}** to accept.',inline=False)
     if waiting:
         guild = bot.get_guild(q['guild_id'])
-        grouped = {tier: [] for tier in range(1, 6)}
+        grouped = {}
         for row in waiting:
             uid = row['user_id']
-            grouped[queue_tier(q['guild_id'], uid, guild)].append(uid)
+            tier = queue_tier(q['guild_id'], uid, guild)
+            priority = tier_priority(q['id'], tier)
+            if priority is not None:
+                grouped.setdefault(priority, []).append((tier, uid))
         sections = []
-        for tier in range(1, 6):
-            if grouped[tier]:
-                entries = '\n'.join(f'**{i}.** {display_identity(uid)}' for i, uid in enumerate(grouped[tier], 1))
-                sections.append(f'**{queue_tier_title(tier)}**\n{entries}')
+        for priority in sorted(grouped):
+            labels = []
+            for tier in range(1, 6):
+                if tier_priority(q['id'], tier) == priority and any(t == tier for t, _ in grouped[priority]):
+                    labels.append(queue_tier_title(tier))
+            entries = '\n'.join(f'**{i}.** {display_identity(uid)}' for i, (_, uid) in enumerate(grouped[priority], 1))
+            sections.append(f'**Priority {priority} — {" + ".join(labels)}**\n{entries}')
         waiting_text = '\n\n'.join(sections)
         # Discord embed fields are limited to 1024 characters.
         if len(waiting_text) > 1024:
@@ -289,8 +308,10 @@ async def offer_next(qid):
     q=db.execute('SELECT * FROM queues WHERE id=?',(qid,)).fetchone()
     if not q or q['paused'] or db.execute('SELECT 1 FROM pending_offers WHERE queue_id=?',(qid,)).fetchone(): return
     if len(get_active(qid)) >= q['capacity']: return
-    waiting=sort_waiting_ids(qid,[r['user_id'] for r in get_waiting(qid)])
     guild=bot.get_guild(q['guild_id'])
+    all_waiting=sort_waiting_ids(qid,[r['user_id'] for r in get_waiting(qid)])
+    waiting=[uid for uid in all_waiting if tier_enabled(qid, queue_tier(q['guild_id'], uid, guild))]
+    disabled_waiting=[uid for uid in all_waiting if not tier_enabled(qid, queue_tier(q['guild_id'], uid, guild))]
     while waiting:
         uid=waiting.pop(0)
         # Name-only guests cannot click Discord buttons, so assign them directly.
@@ -298,7 +319,7 @@ async def offer_next(qid):
             guest_minutes=q['duration_minutes']; now=datetime.now(timezone.utc)
             end=(now+timedelta(minutes=guest_minutes)).isoformat()
             db.execute('INSERT OR REPLACE INTO active_sessions(queue_id,user_id,started_at,active_until) VALUES(?,?,?,?)',(qid,uid,now.isoformat(),end)); db.commit()
-            set_waiting(qid,waiting)
+            set_waiting(qid,disabled_waiting+waiting)
             await notify(qid,f'🍁 {display_identity(uid)} your {q["name"]} slot is ready! Session: **{fmt_duration(guest_minutes)}**.')
             await refresh_panel(qid)
             return await offer_next(qid) if waiting and len(get_active(qid)) < q['capacity'] else None
@@ -307,7 +328,7 @@ async def offer_next(qid):
             try: member=await guild.fetch_member(uid)
             except (discord.NotFound,discord.Forbidden,discord.HTTPException): member=None
         if member is None or is_active_anywhere(q['guild_id'],uid): continue
-        set_waiting(qid,waiting)
+        set_waiting(qid,disabled_waiting+waiting)
         expires=(datetime.now(timezone.utc)+timedelta(minutes=2)).isoformat()
         db.execute('INSERT OR REPLACE INTO pending_offers(queue_id,user_id,expires_at) VALUES(?,?,?)',(qid,uid,expires)); db.commit()
         channel=await get_channel(q['channel_id']) if q['channel_id'] else None
@@ -316,7 +337,7 @@ async def offer_next(qid):
                 await channel.send(f'⏳ {member.mention}, your **{q["name"]}** position is ready! You have **2 minutes** to accept.',view=PositionOfferView(qid,uid),delete_after=300)
             except (discord.Forbidden,discord.HTTPException): pass
         await refresh_panel(qid); return
-    set_waiting(qid,waiting); await refresh_panel(qid)
+    set_waiting(qid,disabled_waiting); await refresh_panel(qid)
 
 async def fill_slots(qid):
     q=db.execute('SELECT * FROM queues WHERE id=?',(qid,)).fetchone()
@@ -349,6 +370,9 @@ class QueuePanel(discord.ui.View):
             if action=='join':
                 if not can_join_queue(q['guild_id'], interaction.user):
                     return await interaction.response.send_message('You need one of these server roles to join: **Queue Manager**, **Strike**, **Tired**, or **Guest Queuers**.', ephemeral=True)
+                member_tier = queue_tier(q['guild_id'], uid, interaction.guild)
+                if not tier_enabled(self.qid, member_tier):
+                    return await interaction.response.send_message(f'The **{queue_tier_title(member_tier)}** tier is disabled for this queue.', ephemeral=True)
                 if q['paused']: return await interaction.response.send_message('This queue is paused.',ephemeral=True)
                 if is_active_anywhere(q['guild_id'], uid): return await interaction.response.send_message('You already have an active slot in another queue. Finish that session before joining another queue.', ephemeral=True)
                 if any(r['user_id']==uid for r in active): return await interaction.response.send_message(f"You're already farming {q['name']}.",ephemeral=True)
@@ -380,6 +404,54 @@ class QueuePanel(discord.ui.View):
 
 class QueueAdmin(app_commands.Group):
     def __init__(self): super().__init__(name='queue',description='Manage farming queues')
+    @app_commands.command(name='priority',description='Set a tier priority for one queue (same number combines tiers; 0 disables)')
+    @app_commands.describe(name='Map queue name',tier='Tier to configure',priority='1–5 sets priority, 0 disables this tier, 6 restores its default priority')
+    @app_commands.choices(tier=[
+        app_commands.Choice(name='Queue Manager',value='1'),
+        app_commands.Choice(name='Strike',value='2'),
+        app_commands.Choice(name='Tired',value='3'),
+        app_commands.Choice(name='Guest Queuers',value='4'),
+        app_commands.Choice(name='Guests (name-only)',value='5')])
+    @manager_check()
+    async def priority(self,interaction:discord.Interaction,name:str,tier:app_commands.Choice[str],priority:app_commands.Range[int,0,6]):
+        if not interaction.guild: return await interaction.response.send_message('Server only.',ephemeral=True)
+        q=queue_by_name(interaction.guild.id,name)
+        if not q: return await interaction.response.send_message('I could not find that map queue. Use /queue list.',ephemeral=True)
+        tier_id=int(tier.value)
+        if priority == 0:
+            db.execute('INSERT INTO queue_tier_priorities(queue_id,tier,priority) VALUES(?,?,NULL) ON CONFLICT(queue_id,tier) DO UPDATE SET priority=NULL',(q['id'],tier_id))
+            detail=f'Disabled **{queue_tier_title(tier_id)}** for **{q["name"]}**.'
+        elif priority == 6:
+            db.execute('DELETE FROM queue_tier_priorities WHERE queue_id=? AND tier=?',(q['id'],tier_id))
+            detail=f'Restored the default priority for **{queue_tier_title(tier_id)}** in **{q["name"]}**.'
+        else:
+            db.execute('INSERT INTO queue_tier_priorities(queue_id,tier,priority) VALUES(?,?,?) ON CONFLICT(queue_id,tier) DO UPDATE SET priority=excluded.priority',(q['id'],tier_id,priority))
+            detail=f'Set **{queue_tier_title(tier_id)}** to **Priority {priority}** for **{q["name"]}**.'
+        db.commit()
+        ids=[r['user_id'] for r in get_waiting(q['id'])]
+        set_waiting(q['id'],ids)
+        await refresh_panel(q['id'])
+        await interaction.response.send_message(detail+' Tiers with the same priority are grouped together; players within that group keep FIFO order.',ephemeral=True)
+    @app_commands.command(name='rename',description='Rename an existing map queue')
+    @app_commands.describe(name='Current map queue name',new_name='New map queue name')
+    @manager_check()
+    async def rename(self,interaction:discord.Interaction,name:str,new_name:str):
+        if not interaction.guild: return await interaction.response.send_message('Server only.',ephemeral=True)
+        q=queue_by_name(interaction.guild.id,name)
+        if not q: return await interaction.response.send_message('I could not find that map queue. Use /queue list.',ephemeral=True)
+        new_name=new_name.strip()
+        if not new_name or len(new_name)>80:
+            return await interaction.response.send_message('New queue name must be 1–80 characters.',ephemeral=True)
+        existing=queue_by_name(interaction.guild.id,new_name)
+        if existing and existing['id'] != q['id']:
+            return await interaction.response.send_message('Another queue already uses that name.',ephemeral=True)
+        old_name=q['name']
+        db.execute('UPDATE queues SET name=? WHERE id=?',(new_name,q['id']))
+        db.commit()
+        await refresh_panel(q['id'])
+        await interaction.response.send_message(
+            f'Renamed **{discord.utils.escape_markdown(old_name)}** to **{discord.utils.escape_markdown(new_name)}**. The existing queue, players, and panel were kept.',
+            ephemeral=True)
     @app_commands.command(name='create',description='Create a map queue using a channel you already created')
     @app_commands.describe(name='Map name',channel='Text channel for this queue',capacity='Maximum simultaneous farmers (1–25)')
     @manager_check()
@@ -400,6 +472,8 @@ class QueueAdmin(app_commands.Group):
         if not interaction.guild: return await interaction.response.send_message('Server only.',ephemeral=True)
         q=queue_by_name(interaction.guild.id,name)
         if not q: return await interaction.response.send_message('I could not find that map queue. Use /queue list.',ephemeral=True)
+        if not tier_enabled(q['id'], 5):
+            return await interaction.response.send_message('The Guests tier is disabled for this queue.',ephemeral=True)
         guest_name=guest_name.strip()
         if not guest_name or len(guest_name)>60: return await interaction.response.send_message('Guest name must be 1–60 characters.',ephemeral=True)
         if db.execute('SELECT 1 FROM guests WHERE queue_id=? AND guest_name=? COLLATE NOCASE',(q['id'],guest_name)).fetchone():
@@ -450,26 +524,6 @@ class QueueAdmin(app_commands.Group):
         db.execute(f'UPDATE queues SET {", ".join(fields)} WHERE id=?',(*vals,q['id'])); db.commit()
         await refresh_panel(q['id'])
         await interaction.response.send_message(f'Updated **{q["name"]}** queue settings.',ephemeral=True)
-    @app_commands.command(name='rename',description='Rename an existing map queue')
-    @app_commands.describe(name='Current map queue name',new_name='New map queue name')
-    @manager_check()
-    async def rename(self,interaction:discord.Interaction,name:str,new_name:str):
-        if not interaction.guild: return await interaction.response.send_message('Server only.',ephemeral=True)
-        q=queue_by_name(interaction.guild.id,name)
-        if not q: return await interaction.response.send_message('I could not find that map queue. Use /queue list.',ephemeral=True)
-        new_name=new_name.strip()
-        if not new_name or len(new_name)>80:
-            return await interaction.response.send_message('New queue name must be 1–80 characters.',ephemeral=True)
-        existing=queue_by_name(interaction.guild.id,new_name)
-        if existing and existing['id'] != q['id']:
-            return await interaction.response.send_message('Another queue already uses that name.',ephemeral=True)
-        old_name=q['name']
-        db.execute('UPDATE queues SET name=? WHERE id=?',(new_name,q['id']))
-        db.commit()
-        await refresh_panel(q['id'])
-        await interaction.response.send_message(
-            f'Renamed **{discord.utils.escape_markdown(old_name)}** to **{discord.utils.escape_markdown(new_name)}**. The existing queue, players, and panel were kept.',
-            ephemeral=True)
     @app_commands.command(name='duration',description='Set the regular-player session duration for a map queue')
     @app_commands.describe(name='Existing map queue name',minutes='Session duration in minutes (1–1440)')
     @manager_check()
